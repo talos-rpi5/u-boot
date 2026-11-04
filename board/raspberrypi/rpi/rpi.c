@@ -14,6 +14,7 @@
 #include <init.h>
 #include <memalign.h>
 #include <mmc.h>
+#include <pci.h>
 #include <asm/gpio.h>
 #include <asm/arch/mbox.h>
 #include <asm/arch/msg.h>
@@ -422,6 +423,14 @@ static void set_usbethaddr(void)
 	if (env_get("usbethaddr"))
 		return;
 
+	/*
+	 * On BCM2712 (Raspberry Pi 5, CM5) the firmware rejects this tag.
+	 * It provides the MAC address in the "local-mac-address" property
+	 * of the RP1 Ethernet node instead, which the Ethernet driver uses.
+	 */
+	if (of_machine_is_compatible("brcm,bcm2712"))
+		return;
+
 	BCM2835_MBOX_INIT_HDR(msg);
 	BCM2835_MBOX_INIT_TAG(&msg->get_mac_address, GET_MAC_ADDRESS);
 
@@ -489,6 +498,26 @@ int misc_init_r(void)
 	set_board_info();
 #endif
 	set_serial_number();
+
+	return 0;
+}
+
+int board_late_init(void)
+{
+	struct udevice *dev;
+
+	/*
+	 * On BCM2712 the Ethernet MAC, GPIOs and clocks are part of the RP1,
+	 * which is attached to pcie2. Its peripherals are described in the
+	 * device tree relative to the RP1 BARs, so the RP1 driver has to
+	 * program the BARs before any of them is probed. Bring it up before
+	 * the network is initialised.
+	 */
+	if (IS_ENABLED(CONFIG_MFD_RP1) &&
+	    of_machine_is_compatible("brcm,bcm2712") &&
+	    dm_pci_find_device(PCI_VENDOR_ID_RPI, PCI_DEVICE_ID_RP1_C0, 0,
+			       &dev))
+		printf("RPI: RP1 not found, no Ethernet\n");
 
 	return 0;
 }

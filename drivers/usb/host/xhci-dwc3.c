@@ -9,6 +9,7 @@
 
 #include <clk.h>
 #include <dm.h>
+#include <dm/device_compat.h>
 #include <generic-phy.h>
 #include <log.h>
 #include <reset.h>
@@ -155,6 +156,77 @@ static int xhci_dwc3_clk_init(struct udevice *dev,
 	return 0;
 }
 
+/*
+ * Apply the optional DT tuning properties handled by the Linux dwc3 core,
+ * e.g. used for the controllers in the Raspberry Pi RP1. This has to be
+ * done after the core soft reset.
+ */
+static void xhci_dwc3_dt_config(struct udevice *dev, struct dwc3 *dwc3_reg)
+{
+	u32 revision = readl(&dwc3_reg->g_snpsid);
+	bool is_dwc3 = (revision & DWC3_GSNPSID_MASK) == 0x55330000;
+	u8 pipe_limit = 0, thr_num = 0, max_burst = 0;
+	u32 reg;
+
+	dev_read_u8(dev, "snps,axi-pipe-limit", &pipe_limit);
+	if (pipe_limit > 16) {
+		dev_warn(dev, "invalid snps,axi-pipe-limit %u\n", pipe_limit);
+	} else if (pipe_limit) {
+		clrsetbits_le32(&dwc3_reg->g_sbuscfg1,
+				DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK,
+				DWC3_GSBUSCFG1_PIPETRANSLIMIT(pipe_limit - 1));
+	}
+
+	/* The threshold register layout differs on DWC_usb31 */
+	if (is_dwc3) {
+		dev_read_u8(dev, "snps,rx-thr-num-pkt", &thr_num);
+		dev_read_u8(dev, "snps,rx-max-burst", &max_burst);
+		if (thr_num && max_burst) {
+			reg = readl(&dwc3_reg->g_rxthrcfg);
+			reg &= ~(DWC3_GRXTHRCFG_RXPKTCNT(~0) |
+				 DWC3_GRXTHRCFG_MAXRXBURSTSIZE(~0));
+			reg |= DWC3_GRXTHRCFG_PKTCNTSEL |
+			       DWC3_GRXTHRCFG_RXPKTCNT(thr_num) |
+			       DWC3_GRXTHRCFG_MAXRXBURSTSIZE(max_burst);
+			writel(reg, &dwc3_reg->g_rxthrcfg);
+		}
+
+		thr_num = 0;
+		max_burst = 0;
+		dev_read_u8(dev, "snps,tx-thr-num-pkt", &thr_num);
+		dev_read_u8(dev, "snps,tx-max-burst", &max_burst);
+		if (thr_num && max_burst) {
+			reg = readl(&dwc3_reg->g_txthrcfg);
+			reg &= ~(DWC3_GTXTHRCFG_TXPKTCNT(~0) |
+				 DWC3_GTXTHRCFG_MAXTXBURSTSIZE(~0));
+			reg |= DWC3_GTXTHRCFG_PKTCNTSEL |
+			       DWC3_GTXTHRCFG_TXPKTCNT(thr_num) |
+			       DWC3_GTXTHRCFG_MAXTXBURSTSIZE(max_burst);
+			writel(reg, &dwc3_reg->g_txthrcfg);
+		}
+	}
+
+	/* GUCTL1 exists from DWC_usb3 2.50a on */
+	if (!is_dwc3 || (revision & DWC3_REVISION_MASK) >= 0x250a) {
+		reg = readl(&dwc3_reg->g_uctl1);
+		if (dev_read_bool(dev, "snps,enhanced-nak-fs-quirk"))
+			reg |= DWC3_GUCTL1_NAK_PER_ENH_FS;
+		if (dev_read_bool(dev, "snps,enhanced-nak-hs-quirk"))
+			reg |= DWC3_GUCTL1_NAK_PER_ENH_HS;
+		if (dev_read_bool(dev, "snps,parkmode-disable-ss-quirk"))
+			reg |= DWC3_GUCTL1_PARKMODE_DISABLE_SS;
+		if (dev_read_bool(dev, "snps,parkmode-disable-hs-quirk"))
+			reg |= DWC3_GUCTL1_PARKMODE_DISABLE_HS;
+		if (dev_read_bool(dev, "snps,parkmode-disable-fsls-quirk"))
+			reg |= DWC3_GUCTL1_PARKMODE_DISABLE_FSLS;
+		writel(reg, &dwc3_reg->g_uctl1);
+	}
+
+	if (dev_read_bool(dev, "snps,dis_rxdet_inp3_quirk"))
+		setbits_le32(&dwc3_reg->g_usb3pipectl[0],
+			     DWC3_GUSB3PIPECTL_DISRXDETP3);
+}
+
 static int xhci_dwc3_probe(struct udevice *dev)
 {
 	struct xhci_hcor *hcor;
@@ -185,6 +257,8 @@ static int xhci_dwc3_probe(struct udevice *dev)
 	dwc3_reg = (struct dwc3 *)((char *)(hccr) + DWC3_REG_OFFSET);
 
 	dwc3_core_init(dwc3_reg);
+
+	xhci_dwc3_dt_config(dev, dwc3_reg);
 
 	/* Set dwc3 usb2 phy config */
 	reg = readl(&dwc3_reg->g_usb2phycfg[0]);

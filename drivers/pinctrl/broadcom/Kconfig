@@ -6,6 +6,15 @@ config PINCTRL_BCM283X
 	  Support pin multiplexing and pin configuration control on
 	  Broadcom's 283x family of SoCs.
 
+config PINCTRL_RP1
+	bool "Raspberry Pi RP1 pin control and GPIO driver"
+	depends on PINCTRL_FULL && OF_CONTROL && DM_GPIO
+	help
+	  Support pin multiplexing, pin configuration and GPIOs of the
+	  Raspberry Pi RP1 I/O controller, found on the Raspberry Pi 5 and
+	  Compute Module 5. This is needed e.g. for the USB VBUS pins and
+	  the Ethernet PHY reset GPIO.
+
 config PINCTRL_BCM6838
 	depends on ARCH_BMIPS && PINCTRL_FULL && OF_CONTROL
 	default y

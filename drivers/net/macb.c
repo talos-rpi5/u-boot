@@ -39,6 +39,9 @@
 #include <asm/io.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <asm/gpio.h>
+#include <dm/device_compat.h>
+#include <phys2bus.h>
 
 /* Without CLK, we rely on the arch definition */
 #if !defined(CONFIG_CLK)
@@ -131,6 +134,7 @@ struct macb_device {
 	unsigned long		dummy_desc_dma;
 
 	const struct device	*dev;
+	struct udevice		*udev;
 	unsigned int    	duplex;
 	unsigned int    	speed;
 	unsigned short		phy_addr;
@@ -143,6 +147,11 @@ struct macb_device {
 	unsigned long		pclk_rate;
 #endif
 	phy_interface_t		phy_interface;
+
+	/* AXI pipeline settings from DT, 0 = leave the reset value */
+	u8			aw2w_max_pipe;
+	u8			ar2r_max_pipe;
+	bool			use_aw2b_fill;
 };
 
 struct macb_usrio_cfg {
@@ -284,35 +293,36 @@ int macb_miiphy_write(struct mii_dev *bus, int phy_adr, int devad, int reg,
 static inline void macb_invalidate_ring_desc(struct macb_device *macb, bool rx)
 {
 	if (rx)
-		invalidate_dcache_range(macb->rx_ring_dma,
-			ALIGN(macb->rx_ring_dma + MACB_RX_DMA_DESC_SIZE,
-			      PKTALIGN));
+		invalidate_dcache_range((ulong)macb->rx_ring,
+					ALIGN((ulong)macb->rx_ring +
+					      MACB_RX_DMA_DESC_SIZE, PKTALIGN));
 	else
-		invalidate_dcache_range(macb->tx_ring_dma,
-			ALIGN(macb->tx_ring_dma + MACB_TX_DMA_DESC_SIZE,
-			      PKTALIGN));
+		invalidate_dcache_range((ulong)macb->tx_ring,
+					ALIGN((ulong)macb->tx_ring +
+					      MACB_TX_DMA_DESC_SIZE, PKTALIGN));
 }
 
 static inline void macb_flush_ring_desc(struct macb_device *macb, bool rx)
 {
 	if (rx)
-		flush_dcache_range(macb->rx_ring_dma, macb->rx_ring_dma +
+		flush_dcache_range((ulong)macb->rx_ring, (ulong)macb->rx_ring +
 				   ALIGN(MACB_RX_DMA_DESC_SIZE, PKTALIGN));
 	else
-		flush_dcache_range(macb->tx_ring_dma, macb->tx_ring_dma +
+		flush_dcache_range((ulong)macb->tx_ring, (ulong)macb->tx_ring +
 				   ALIGN(MACB_TX_DMA_DESC_SIZE, PKTALIGN));
 }
 
 static inline void macb_flush_rx_buffer(struct macb_device *macb)
 {
-	flush_dcache_range(macb->rx_buffer_dma, macb->rx_buffer_dma +
+	flush_dcache_range((ulong)macb->rx_buffer, (ulong)macb->rx_buffer +
 			   ALIGN(macb->rx_buffer_size * MACB_RX_RING_SIZE,
 				 PKTALIGN));
 }
 
 static inline void macb_invalidate_rx_buffer(struct macb_device *macb)
 {
-	invalidate_dcache_range(macb->rx_buffer_dma, macb->rx_buffer_dma +
+	invalidate_dcache_range((ulong)macb->rx_buffer,
+				(ulong)macb->rx_buffer +
 				ALIGN(macb->rx_buffer_size * MACB_RX_RING_SIZE,
 				      PKTALIGN));
 }
@@ -359,7 +369,8 @@ static int _macb_send(struct macb_device *macb, const char *name, void *packet,
 		tx_head = tx_head * 2;
 
 	macb->tx_ring[tx_head].ctrl = ctrl;
-	macb_set_addr(macb, &macb->tx_ring[tx_head], paddr);
+	macb_set_addr(macb, &macb->tx_ring[tx_head],
+		      dev_phys_to_bus(macb->udev, paddr));
 
 	barrier();
 	macb_flush_ring_desc(macb, TX);
@@ -838,7 +849,7 @@ static int gmac_init_multi_queues(struct macb_device *macb)
 
 	macb->dummy_desc->ctrl = MACB_BIT(TX_USED);
 	macb->dummy_desc->addr = 0;
-	flush_dcache_range(macb->dummy_desc_dma, macb->dummy_desc_dma +
+	flush_dcache_range((ulong)macb->dummy_desc, (ulong)macb->dummy_desc +
 			ALIGN(MACB_TX_DUMMY_DMA_DESC_SIZE, PKTALIGN));
 	paddr = macb->dummy_desc_dma;
 
@@ -881,6 +892,29 @@ static void gmac_configure_dma(struct macb_device *macb)
 		dmacfg |= GEM_BIT(ADDR64);
 
 	gem_writel(macb, DMACFG, dmacfg);
+}
+
+static void gem_init_axi(struct macb_device *macb)
+{
+	u32 amp;
+
+	/*
+	 * AXI pipeline setup, e.g. for the GEM in the Raspberry Pi RP1.
+	 * Only touch the values specified in the device tree, some hardware
+	 * has reset values > 1.
+	 */
+	if (!macb->use_aw2b_fill && !macb->aw2w_max_pipe &&
+	    !macb->ar2r_max_pipe)
+		return;
+
+	amp = gem_readl(macb, AMP);
+	if (macb->use_aw2b_fill)
+		amp = GEM_BFINS(AW2B_FILL, GEM_AW2B_FILL_AW2B, amp);
+	if (macb->aw2w_max_pipe)
+		amp = GEM_BFINS(AW2W_MAX_PIPE, macb->aw2w_max_pipe, amp);
+	if (macb->ar2r_max_pipe)
+		amp = GEM_BFINS(AR2R_MAX_PIPE, macb->ar2r_max_pipe, amp);
+	gem_writel(macb, AMP, amp);
 }
 
 static int _macb_init(struct udevice *dev, const char *name)
@@ -944,6 +978,7 @@ static int _macb_init(struct udevice *dev, const char *name)
 	}
 
 	if (macb_is_gem(macb)) {
+		gem_init_axi(macb);
 		/* Initialize DMA properties */
 		gmac_configure_dma(macb);
 		/* Check the multi queue and initialize the queue for tx */
@@ -1144,6 +1179,19 @@ static void _macb_eth_initialize(struct macb_device *macb)
 					   &macb->dummy_desc_dma);
 
 	/*
+	 * The *_dma fields are programmed into the controller, so convert
+	 * them to the device's bus address space. This matters when the MAC
+	 * sits behind a bus with a DMA offset, e.g. the RP1 on the
+	 * Raspberry Pi 5, which is attached over PCIe. Cache maintenance is
+	 * done on the CPU addresses.
+	 */
+	macb->rx_buffer_dma = dev_phys_to_bus(macb->udev, macb->rx_buffer_dma);
+	macb->rx_ring_dma = dev_phys_to_bus(macb->udev, macb->rx_ring_dma);
+	macb->tx_ring_dma = dev_phys_to_bus(macb->udev, macb->tx_ring_dma);
+	macb->dummy_desc_dma = dev_phys_to_bus(macb->udev,
+					       macb->dummy_desc_dma);
+
+	/*
 	 * Do some basic initialization so that we at least can talk
 	 * to the PHY
 	 */
@@ -1216,7 +1264,7 @@ static const struct eth_ops macb_eth_ops = {
 static int macb_enable_clk(struct udevice *dev)
 {
 	struct macb_device *macb = dev_get_priv(dev);
-	struct clk clk;
+	struct clk clk, opt_clk;
 	ulong clk_rate;
 	int ret;
 
@@ -1230,6 +1278,19 @@ static int macb_enable_clk(struct udevice *dev)
 	 * don't fail for ret == -ENOSYS.
 	 */
 	ret = clk_enable(&clk);
+	if (ret && ret != -ENOSYS)
+		return ret;
+
+	/* Optional bus and timestamp unit clocks */
+	ret = clk_get_by_name_optional(dev, "hclk", &opt_clk);
+	if (!ret)
+		ret = clk_enable(&opt_clk);
+	if (ret && ret != -ENOSYS)
+		return ret;
+
+	ret = clk_get_by_name_optional(dev, "tsu_clk", &opt_clk);
+	if (!ret)
+		ret = clk_enable(&opt_clk);
 	if (ret && ret != -ENOSYS)
 		return ret;
 
@@ -1257,6 +1318,39 @@ static struct macb_config default_gem_config = {
 	.usrio = &macb_default_usrio,
 };
 
+/*
+ * Pulse the optional "phy-reset-gpios" (legacy MAC-node binding, used e.g.
+ * by the Raspberry Pi 5) once before the PHY is accessed.
+ */
+static int macb_phy_hw_reset(struct udevice *dev)
+{
+	struct gpio_desc reset_gpio;
+	u32 duration_ms;
+	int ret;
+
+	if (!CONFIG_IS_ENABLED(DM_GPIO))
+		return 0;
+
+	ret = gpio_request_by_name(dev, "phy-reset-gpios", 0, &reset_gpio,
+				   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret) {
+		dev_err(dev, "failed to get phy-reset-gpios: %d\n", ret);
+		return ret;
+	}
+
+	duration_ms = dev_read_u32_default(dev, "phy-reset-duration", 10);
+	mdelay(duration_ms);
+	dm_gpio_set_value(&reset_gpio, 0);
+	dm_gpio_free(dev, &reset_gpio);
+
+	/* Give the PHY time to come out of reset, as phylib does */
+	mdelay(15);
+
+	return 0;
+}
+
 static int macb_eth_probe(struct udevice *dev)
 {
 	struct eth_pdata *pdata = dev_get_plat(dev);
@@ -1264,6 +1358,7 @@ static int macb_eth_probe(struct udevice *dev)
 	struct ofnode_phandle_args phandle_args;
 	int ret;
 
+	macb->udev = dev;
 	macb->phy_interface = dev_read_phy_mode(dev);
 	if (macb->phy_interface == PHY_INTERFACE_MODE_NA)
 		return -EINVAL;
@@ -1292,6 +1387,10 @@ static int macb_eth_probe(struct udevice *dev)
 	if (ret)
 		return ret;
 #endif
+
+	ret = macb_phy_hw_reset(dev);
+	if (ret)
+		return ret;
 
 	_macb_eth_initialize(macb);
 
@@ -1367,6 +1466,10 @@ static int macb_eth_of_to_plat(struct udevice *dev)
 	pdata->iobase = (uintptr_t)dev_remap_addr(dev);
 	if (!pdata->iobase)
 		return -EINVAL;
+
+	dev_read_u8(dev, "cdns,aw2w-max-pipe", &macb->aw2w_max_pipe);
+	dev_read_u8(dev, "cdns,ar2r-max-pipe", &macb->ar2r_max_pipe);
+	macb->use_aw2b_fill = dev_read_bool(dev, "cdns,use-aw2b-fill");
 
 	return macb_late_eth_of_to_plat(dev);
 }

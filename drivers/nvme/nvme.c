@@ -11,11 +11,15 @@
 #include <log.h>
 #include <malloc.h>
 #include <memalign.h>
+#include <pci.h>
 #include <phys2bus.h>
 #include <time.h>
+#include <asm/global_data.h>
 #include <dm/device-internal.h>
 #include <linux/compat.h>
 #include "nvme.h"
+
+DECLARE_GLOBAL_DATA_PTR;
 
 #define NVME_Q_DEPTH		2
 #define NVME_AQ_DEPTH		2
@@ -61,6 +65,77 @@ static int nvme_wait_csts(struct nvme_dev *dev, u32 mask, u32 val)
 	return -ETIME;
 }
 
+/**
+ * nvme_dma_addr() - translate a CPU physical address to a device bus address
+ *
+ * @dev:	NVMe device
+ * @cpu_addr:	CPU physical address of a DMA buffer, or 0 for "no buffer"
+ * Return: address to program into the controller. 0 is kept as 0.
+ */
+static dma_addr_t nvme_dma_addr(struct nvme_dev *dev, phys_addr_t cpu_addr)
+{
+	if (!cpu_addr)
+		return 0;
+
+	if (dev->dma_size && cpu_addr >= dev->dma_cpu &&
+	    cpu_addr - dev->dma_cpu < dev->dma_size)
+		return cpu_addr - dev->dma_cpu + dev->dma_bus;
+
+	return dev_phys_to_bus(dev->udev, cpu_addr);
+}
+
+/**
+ * nvme_get_dma_window() - look up the PCI host controller's inbound window
+ *
+ * PCI devices found by enumeration usually have no device-tree node, so the
+ * driver model does not set up DMA constraints for them and
+ * dev_phys_to_bus() returns the CPU address unchanged. On SoCs where system
+ * RAM appears at a non-zero PCI bus address (e.g. BCM2712, where pcie1 maps
+ * bus 0x10_0000_0000 to CPU 0), this would make the controller DMA outside
+ * the inbound window. Cache the host controller's dma-ranges entry that
+ * covers system RAM instead.
+ *
+ * @dev:	NVMe device
+ */
+static void nvme_get_dma_window(struct nvme_dev *dev)
+{
+	struct udevice *parent = dev_get_parent(dev->udev);
+	struct pci_region region;
+	struct udevice *ctlr;
+	int i;
+
+	dev->dma_size = 0;
+
+	if (!CONFIG_IS_ENABLED(PCI) || !parent ||
+	    device_get_uclass_id(parent) != UCLASS_PCI)
+		return;
+
+	ctlr = pci_get_controller(dev->udev);
+	if (!ctlr || !dev_has_ofnode(ctlr) ||
+	    !ofnode_has_property(dev_ofnode(ctlr), "dma-ranges")) {
+		log_debug("%s: no dma-ranges, using 1:1 DMA\n",
+			  dev->udev->name);
+		return;
+	}
+
+	for (i = 0; !pci_get_dma_regions(ctlr, &region, i); i++) {
+		if (gd->ram_base < region.phys_start ||
+		    gd->ram_base - region.phys_start >= region.size)
+			continue;
+
+		dev->dma_cpu = region.phys_start;
+		dev->dma_bus = region.bus_start;
+		dev->dma_size = region.size;
+		log_debug("%s: DMA window cpu %llx -> bus %llx, size %llx\n",
+			  dev->udev->name, (u64)dev->dma_cpu,
+			  (u64)dev->dma_bus, dev->dma_size);
+		return;
+	}
+
+	log_debug("%s: no dma-ranges entry covers RAM, using 1:1 DMA\n",
+		  dev->udev->name);
+}
+
 static int nvme_setup_prps(struct nvme_dev *dev, u64 *prp2,
 			   int total_len, u64 dma_addr)
 {
@@ -101,8 +176,8 @@ static int nvme_setup_prps(struct nvme_dev *dev, u64 *prp2,
 			printf("Error: malloc prp_pool fail\n");
 			return -ENOMEM;
 		}
-		dev->prp_pool_dma = dev_phys_to_bus(dev->udev,
-						    (uintptr_t)dev->prp_pool);
+		dev->prp_pool_dma = nvme_dma_addr(dev,
+						  (uintptr_t)dev->prp_pool);
 		dev->prp_entry_num = num_pages * (prps_per_page - 1) + 1;
 	}
 
@@ -111,7 +186,7 @@ static int nvme_setup_prps(struct nvme_dev *dev, u64 *prp2,
 	while (nprps) {
 		if ((i == (prps_per_page - 1)) && nprps > 1) {
 			dma_addr_t prp_pool_dma =
-			    dev_phys_to_bus(dev->udev, (uintptr_t)prp_pool);
+			    nvme_dma_addr(dev, (uintptr_t)prp_pool);
 			*(prp_pool + i) = cpu_to_le64(prp_pool_dma +
 								page_size);
 			i = 0;
@@ -262,15 +337,13 @@ static struct nvme_queue *nvme_alloc_queue(struct nvme_dev *dev,
 	nvmeq->cqes = (void *)memalign(4096, NVME_CQ_ALLOCATION);
 	if (!nvmeq->cqes)
 		goto free_nvmeq;
-	nvmeq->cq_dma_addr = dev_phys_to_bus(dev->udev,
-					     (uintptr_t)nvmeq->cqes);
+	nvmeq->cq_dma_addr = nvme_dma_addr(dev, (uintptr_t)nvmeq->cqes);
 	memset((void *)nvmeq->cqes, 0, NVME_CQ_SIZE(depth));
 
 	nvmeq->sq_cmds = (void *)memalign(4096, NVME_SQ_SIZE(depth));
 	if (!nvmeq->sq_cmds)
 		goto free_queue;
-	nvmeq->sq_dma_addr = dev_phys_to_bus(dev->udev,
-					     (uintptr_t)nvmeq->sq_cmds);
+	nvmeq->sq_dma_addr = nvme_dma_addr(dev, (uintptr_t)nvmeq->sq_cmds);
 	memset((void *)nvmeq->sq_cmds, 0, NVME_SQ_SIZE(depth));
 
 	nvmeq->dev = dev;
@@ -476,7 +549,7 @@ int nvme_identify(struct nvme_dev *dev, unsigned nsid,
 {
 	struct nvme_command c;
 	u32 page_size = dev->page_size;
-	dma_addr_t dma_addr = dev_phys_to_bus(dev->udev, cpu_addr);
+	dma_addr_t dma_addr = nvme_dma_addr(dev, cpu_addr);
 	int offset = dma_addr & (page_size - 1);
 	int length = sizeof(struct nvme_id_ctrl);
 	int ret;
@@ -511,7 +584,7 @@ int nvme_set_features(struct nvme_dev *dev, unsigned fid, unsigned dword11,
 		      dma_addr_t cpu_addr, u32 *result)
 {
 	struct nvme_command c;
-	dma_addr_t dma_addr = dev_phys_to_bus(dev->udev, cpu_addr);
+	dma_addr_t dma_addr = nvme_dma_addr(dev, cpu_addr);
 
 	memset(&c, 0, sizeof(c));
 	c.features.opcode = nvme_admin_set_features;
@@ -750,7 +823,7 @@ static ulong nvme_blk_rw(struct udevice *udev, lbaint_t blknr,
 	u64 prp2;
 	u64 total_len = blkcnt << desc->log2blksz;
 	u64 temp_len = total_len;
-	uintptr_t dma_addr = dev_phys_to_bus(udev, (uintptr_t)buffer);
+	uintptr_t dma_addr = nvme_dma_addr(dev, (uintptr_t)buffer);
 
 	u64 slba = blknr;
 	u16 lbas = 1 << (dev->max_transfer_shift - ns->lba_shift);
@@ -833,6 +906,7 @@ int nvme_init(struct udevice *udev)
 
 	ndev->udev = udev;
 	INIT_LIST_HEAD(&ndev->namespaces);
+	nvme_get_dma_window(ndev);
 	if (readl(&ndev->bar->csts) == -1) {
 		ret = -EBUSY;
 		printf("Error: %s: Controller not ready!\n", udev->name);
@@ -866,7 +940,7 @@ int nvme_init(struct udevice *udev)
 		goto free_queue;
 	}
 
-	ndev->prp_pool_dma = dev_phys_to_bus(udev, (uintptr_t)ndev->prp_pool);
+	ndev->prp_pool_dma = nvme_dma_addr(ndev, (uintptr_t)ndev->prp_pool);
 	ndev->prp_entry_num = MAX_PRP_POOL >> 3;
 
 	ret = nvme_setup_io_queues(ndev);

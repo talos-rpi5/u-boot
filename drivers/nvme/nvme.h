@@ -620,6 +620,9 @@ struct nvme_dev {
 	u8 vwc;
 	u64 *prp_pool;
 	uintptr_t prp_pool_dma;
+	phys_addr_t dma_cpu;
+	dma_addr_t dma_bus;
+	u64 dma_size;
 	u32 prp_entry_num;
 	u32 nn;
 };

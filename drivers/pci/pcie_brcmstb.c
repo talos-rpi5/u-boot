@@ -793,9 +793,12 @@ static int brcm_pcie_remove(struct udevice *dev)
 	struct brcm_pcie *pcie = dev_get_priv(dev);
 	void __iomem *base = pcie->base;
 
-	/* Assert fundamental reset */
-	setbits_le32(base + pcie->pcie_cfg->offsets[RGR1_SW_INIT_1],
-		     PCIE_RGR1_SW_INIT_1_PERST_MASK);
+	/*
+	 * Assert fundamental reset. Use the per-SoC helper: on BCM2712 the
+	 * PERST# control moved to PCIE_MISC_PCIE_CTRL (active low), and
+	 * offsets[RGR1_SW_INIT_1] is 0 there.
+	 */
+	pcie->pcie_cfg->perst_set(pcie, 1);
 
 	/* Turn off SerDes */
 	setbits_le32(base + pcie->pcie_cfg->offsets[PCIE_HARD_DEBUG],

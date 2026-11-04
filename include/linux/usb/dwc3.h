@@ -63,8 +63,7 @@ struct dwc3 {					/* offset: 0xC100 */
 	u32 reserved1;
 
 	u32 g_sts;
-
-	u32 reserved2;
+	u32 g_uctl1;
 
 	u32 g_snpsid;
 	u32 g_gpio;
@@ -155,6 +154,25 @@ struct dwc3 {					/* offset: 0xC100 */
 /* Global Configuration Register */
 #define DWC3_GCTL_PWRDNSCALE(n)			((n) << 19)
 #define DWC3_GCTL_U2RSTECN			(1 << 16)
+
+/* Global SoC Bus Configuration Register 1 */
+#define DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK	(0xf << 8)
+#define DWC3_GSBUSCFG1_PIPETRANSLIMIT(n)	(((n) & 0xf) << 8)
+
+/* Global TX / RX Threshold Configuration Registers (DWC_usb3 only) */
+#define DWC3_GTXTHRCFG_MAXTXBURSTSIZE(n)	(((n) & 0xff) << 16)
+#define DWC3_GTXTHRCFG_TXPKTCNT(n)		(((n) & 0xf) << 24)
+#define DWC3_GTXTHRCFG_PKTCNTSEL		(1 << 29)
+#define DWC3_GRXTHRCFG_MAXRXBURSTSIZE(n)	(((n) & 0x1f) << 19)
+#define DWC3_GRXTHRCFG_RXPKTCNT(n)		(((n) & 0xf) << 24)
+#define DWC3_GRXTHRCFG_PKTCNTSEL		(1 << 29)
+
+/* Global User Control 1 Register */
+#define DWC3_GUCTL1_NAK_PER_ENH_FS		(1 << 19)
+#define DWC3_GUCTL1_NAK_PER_ENH_HS		(1 << 18)
+#define DWC3_GUCTL1_PARKMODE_DISABLE_SS		(1 << 17)
+#define DWC3_GUCTL1_PARKMODE_DISABLE_HS		(1 << 16)
+#define DWC3_GUCTL1_PARKMODE_DISABLE_FSLS	(1 << 15)
 #define DWC3_GCTL_RAMCLKSEL(x)			\
 		(((x) & DWC3_GCTL_CLK_MASK) << 6)
 #define DWC3_GCTL_CLK_BUS			(0)
